@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "FlightCC – Best Card for Flights",
+  "version": "1.0.0",
+  "description": "Automatically suggests the best credit card to use when booking flights on MakeMyTrip.",
+  "permissions": [
+    "storage",
+    "scripting",
+    "tabs"
+  ],
+  "host_permissions": [
+    "*://*.makemytrip.com/*"
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_icon": {
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background/service_worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.makemytrip.com/*"],
+      "js": ["content/content.js"],
+      "css": ["content/overlay.css"],
+      "run_at": "document_start"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["content/page-hook.js"],
+      "matches": ["*://*.makemytrip.com/*"]
+    }
+  ],
+  "icons": {
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

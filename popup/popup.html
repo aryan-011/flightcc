@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FlightCC</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="header">
+      <span class="logo">✈ FlightCC</span>
+      <span class="tagline">Best card for flights</span>
+    </div>
+
+    <div class="section">
+      <h2 class="section-title">Your Cards</h2>
+      <ul id="card-list" class="card-list">
+        <!-- Populated by popup.js -->
+      </ul>
+      <p id="no-cards-msg" class="no-cards" style="display:none;">
+        No cards added yet. Add one below.
+      </p>
+    </div>
+
+    <div class="section add-section">
+      <h2 class="section-title">Add a Card</h2>
+      <form id="add-card-form" autocomplete="off">
+        <div class="field">
+          <label for="bank">Bank</label>
+          <select id="bank" name="bank" required>
+            <option value="">Select bank…</option>
+            <option>HDFC</option>
+            <option>AXIS</option>
+            <option>SBI</option>
+            <option>ICICI</option>
+            <option>KOTAK</option>
+            <option>INDUSIND</option>
+            <option>AMERICAN EXPRESS</option>
+            <option>YES</option>
+            <option>CITI</option>
+            <option>RBL</option>
+            <option>STANDARD CHARTERED</option>
+            <option>IDFC FIRST</option>
+            <option>OTHER</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="variant">Card Name / Variant</label>
+          <input
+            id="variant"
+            name="variant"
+            type="text"
+            placeholder="e.g. Regalia Gold, Atlas, Simply Click"
+            required
+            maxlength="40"
+          />
+        </div>
+
+        <div class="field">
+          <label for="network">Network</label>
+          <select id="network" name="network">
+            <option value="">Unknown</option>
+            <option>Visa</option>
+            <option>Mastercard</option>
+            <option>Rupay</option>
+            <option>Amex</option>
+            <option>Diners</option>
+          </select>
+        </div>
+
+        <button type="submit" class="btn-add">+ Add Card</button>
+      </form>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
