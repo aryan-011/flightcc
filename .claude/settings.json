@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node -e ' *)",
+      "Bash(node test/parse-mmt.test.js)",
+      "Bash(echo \"EXIT CODE: $?\")",
+      "Bash(node --check content/mmt-parser.js)",
+      "Bash(node --check content/page-hook.js)",
+      "Bash(node --check content/content.js)",
+      "Bash(node --check content/offers.js)",
+      "Bash(node -e \"JSON.parse\\(require\\('fs'\\).readFileSync\\('manifest.json','utf8'\\)\\); console.log\\('  manifest.json OK'\\)\")",
+      "Bash(echo \"exit=$?\")",
+      "Read(//tmp/**)",
+      "Bash(echo \"EXIT: $?\")"
+    ]
+  }
+}
