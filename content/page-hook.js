@@ -8,6 +8,7 @@
 
   const MESSAGE_TYPE = "FLIGHTCC_API_SNIPPETS";
   const OFFERS_MESSAGE_TYPE = "FLIGHTCC_STRUCTURED_OFFERS";
+  const FARE_TOTAL_MESSAGE_TYPE = "FLIGHTCC_FARE_TOTAL";
   // MMT coupons endpoint: response is SSE + base64 + gzip. Handled specially
   // via the shared parser (FlightCCMmtParser), not the loose snippet path.
   const COUPONS_ENDPOINT = "reviewtravellerdt";
@@ -146,6 +147,10 @@
    * isEnabled) to the content script — never raw text. The raw SSE body is
    * base64+gzip, so we never fall through to the snippet path for it.
    *
+   * parseMmtReview decodes the body ONCE and returns both the offers AND the
+   * fare summary, so we also post FLIGHTCC_FARE_TOTAL (MMT's real Total Amount)
+   * from the same decode — no second gunzip pass.
+   *
    * Gzip in the browser uses DecompressionStream('gzip') via the shared
    * gunzipBase64Browser helper; the whole call is wrapped in try/catch so an
    * unsupported environment degrades gracefully (content.js DOM/static path).
@@ -154,27 +159,53 @@
     const parser =
       (typeof self !== "undefined" && self.FlightCCMmtParser) ||
       (typeof window !== "undefined" && window.FlightCCMmtParser);
-    if (!parser || typeof parser.parseMmtCoupons !== "function") {
+    if (!parser || typeof parser.parseMmtReview !== "function") {
       return; // parser not loaded — don't emit base64 garbage as snippets
     }
     if (typeof fullText !== "string" || !fullText) return;
     try {
-      const parsed = await parser.parseMmtCoupons(fullText, parser.gunzipBase64Browser);
-      if (!Array.isArray(parsed) || parsed.length === 0) return;
-      // Enrich with cardType (Credit / Debit / EMI) so content.js can rank
-      // card-type eligibility without re-deriving it.
-      const offers = parsed.map((o) => ({
-        couponCode: o.couponCode,
-        bank: o.bank,
-        amount: o.amount,
-        description: o.description,
-        cardType: parser.deriveCardType(o.description),
-        isEnabled: o.isEnabled,
-      }));
-      window.postMessage(
-        { source: "flightcc-page-hook", type: OFFERS_MESSAGE_TYPE, url, offers },
-        window.location.origin
+      const { offers: parsed, fare } = await parser.parseMmtReview(
+        fullText,
+        parser.gunzipBase64Browser
       );
+
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        // Enrich with cardType (Credit / Debit / EMI) so content.js can rank
+        // card-type eligibility without re-deriving it.
+        const offers = parsed.map((o) => ({
+          couponCode: o.couponCode,
+          bank: o.bank,
+          amount: o.amount,
+          description: o.description,
+          cardType: parser.deriveCardType(o.description),
+          isEnabled: o.isEnabled,
+        }));
+        window.postMessage(
+          { source: "flightcc-page-hook", type: OFFERS_MESSAGE_TYPE, url, offers },
+          window.location.origin
+        );
+      }
+
+      // Post MMT's real Total Amount separately so a fare failure never blocks
+      // offers (and the content.js DOM fallback still covers a miss). Only post
+      // a finite total — base/taxes ride along for the reconciliation guard.
+      try {
+        if (fare && Number.isFinite(fare.total)) {
+          window.postMessage(
+            {
+              source: "flightcc-page-hook",
+              type: FARE_TOTAL_MESSAGE_TYPE,
+              total: fare.total,
+              base: fare.base,
+              taxes: fare.taxes,
+              url,
+            },
+            window.location.origin
+          );
+        }
+      } catch (e) {
+        // swallow — content.js DOM fallback covers the total
+      }
     } catch (e) {
       // swallow — DOM scrape + static offers in content.js still cover this
     }

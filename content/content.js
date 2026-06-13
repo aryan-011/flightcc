@@ -16,11 +16,16 @@
   const OVERLAY_ID = "flightcc-overlay";
   const HOOK_MESSAGE_TYPE = "FLIGHTCC_API_SNIPPETS";
   const HOOK_OFFERS_TYPE = "FLIGHTCC_STRUCTURED_OFFERS";
+  const HOOK_FARE_TOTAL_TYPE = "FLIGHTCC_FARE_TOTAL";
   const API_OFFERS = []; // text-snippet fallback offers (non-coupons endpoints)
   const API_OFFER_KEYS = new Set();
   // Structured offers from the coupons API, keyed by couponCode so the repeated
   // stream emissions (24 then 30 coupons …) OVERWRITE rather than duplicate.
   const structuredOffers = new Map();
+  // MMT's real Total Amount from the reviewtravellerdt API (page hook), as
+  // { total, base, taxes }. Preferred source for detectFlightPrice(); null
+  // until the API reports it. base/taxes feed the reconciliation guard.
+  let apiFareTotal = null;
   let rerunTimer = null;
   let observersStarted = false;
 
@@ -73,12 +78,37 @@
         return;
       }
 
+      // MMT's real Total Amount (anchors Final = total − savings; preferred
+      // over any DOM/median price guess).
+      if (data.type === HOOK_FARE_TOTAL_TYPE) {
+        ingestFareTotal(data);
+        return;
+      }
+
       // Fallback path: loose text snippets to be regex-mined.
       if (data.type === HOOK_MESSAGE_TYPE) {
         ingestSnippets(Array.isArray(data.snippets) ? data.snippets : [], data.url);
         return;
       }
     });
+  }
+
+  /**
+   * Store MMT's real Total Amount (and base/taxes for the reconciliation guard)
+   * from the page hook. Re-runs only when the numbers actually change so a
+   * repeated stream emission doesn't churn the overlay.
+   */
+  function ingestFareTotal(data) {
+    const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+    const next = { total: num(data.total), base: num(data.base), taxes: num(data.taxes) };
+    const prev = apiFareTotal;
+    const changed =
+      !prev ||
+      prev.total !== next.total ||
+      prev.base !== next.base ||
+      prev.taxes !== next.taxes;
+    apiFareTotal = next;
+    if (changed) scheduleRun(300);
   }
 
   function addApiOffer(offer) {
@@ -517,7 +547,80 @@
 
   // ─── Price detection ──────────────────────────────────────────────────────
 
+  /**
+   * MMT's API total, gated by the base + taxes reconciliation guard. If base,
+   * taxes AND total are all known but base + taxes don't sum to total (beyond a
+   * ±2 rupee rounding tolerance), the total has drifted — return null so we
+   * fall back rather than anchor a final value to a number we can't trust.
+   */
+  function reconciledApiTotal() {
+    if (!apiFareTotal) return null;
+    const { total, base, taxes } = apiFareTotal;
+    if (typeof total !== "number" || !Number.isFinite(total)) return null;
+    if (typeof base === "number" && typeof taxes === "number") {
+      if (Math.abs(base + taxes - total) > 2) return null;
+    }
+    return total;
+  }
+
+  /**
+   * DOM fallback for the Total Amount — covers cached / non-intercepted loads
+   * where the API hook never fired. Finds the tightest fare-summary row whose
+   * label matches /total amount/i, then reads the ₹ value that follows it.
+   */
+  function detectTotalFromDom() {
+    if (!document.body) return null;
+    const parser = typeof window !== "undefined" ? window.FlightCCMmtParser : null;
+    const parseRupees =
+      parser && typeof parser.parseRupees === "function"
+        ? parser.parseRupees
+        : (t) => {
+            const m = String(t || "").match(/([\d,]+)/);
+            return m ? parseInt(m[1].replace(/,/g, ""), 10) : null;
+          };
+
+    let best = null;
+    let bestLen = Infinity;
+    document.querySelectorAll("div, span, p, li, td, tr").forEach((el) => {
+      if (el.closest(`#${OVERLAY_ID}`)) return; // never read our own overlay
+      const text = (el.innerText || "").replace(/\s+/g, " ").trim();
+      if (!text || text.length > 80) return; // keep it to a single summary row
+      if (!/total amount/i.test(text)) return;
+      if (!/₹|\brs\.?\b|\binr\b/i.test(text)) return; // must carry a value
+      if (text.length < bestLen) {
+        best = text;
+        bestLen = text.length;
+      }
+    });
+    if (best == null) return null;
+
+    // Drop everything up to and including the label so a number inside the
+    // label (rare) can't be mistaken for the amount.
+    const after = best.replace(/^.*?total amount/i, "");
+    const value = parseRupees(after);
+    return typeof value === "number" && Number.isFinite(value) && value > 500
+      ? value
+      : null;
+  }
+
+  /**
+   * Detected fare for the current page, as a priority chain — first hit wins:
+   *   1. MMT's real Total Amount from the API (reconciled)        — authoritative
+   *   2. the "Total Amount" fare-summary row in the DOM           — cached loads
+   *   3. existing CSS-selector price lookups
+   *   4. median of all ₹ figures in the page                      — LAST resort
+   * Sources 3–4 are the old guesses, kept only as fallbacks below the real total.
+   */
   function detectFlightPrice() {
+    // 1. Real total from the API.
+    const apiTotal = reconciledApiTotal();
+    if (typeof apiTotal === "number" && apiTotal > 0) return apiTotal;
+
+    // 2. "Total Amount" row in the DOM.
+    const domTotal = detectTotalFromDom();
+    if (typeof domTotal === "number" && domTotal > 0) return domTotal;
+
+    // 3. Existing CSS-selector lookups.
     const selectors = [
       ".price-info .actual-price",
       ".fareDetail .amount",
@@ -534,6 +637,7 @@
       if (value > 500) return value;
     }
 
+    // 4. Median-of-₹-figures guess — last resort only.
     const allText = document.body ? document.body.innerText : "";
     const matches = [...allText.matchAll(/₹\s*([\d,]{4,7})/g)];
     const prices = matches
@@ -568,6 +672,30 @@
       return `Up to ₹${offer.maxDiscount.toLocaleString("en-IN")} (est.)`;
     }
     return "Estimated";
+  }
+
+  /**
+   * Headline "Total · Save · Final" line, anchored to MMT's real Total Amount.
+   *   • Total: shown whenever a real total is known (price is a positive number).
+   *   • Save:  the offer benefit — real "Save ₹X", or an "(est.)"-tagged estimate.
+   *   • Final: total − savings, shown ONLY for real coupons with a known total.
+   *
+   * Estimates never show a Final: their savings is a percentage guess and a
+   * fabricated final would read as a precise payable amount. When the total is
+   * genuinely unknown (all four price sources failed) only Save is shown — we
+   * never invent a total.
+   */
+  function formatSummaryLine(best, price) {
+    const benefit = formatOfferBenefit(best, price);
+    const totalKnown =
+      typeof price === "number" && Number.isFinite(price) && price > 0;
+    if (!totalKnown) return benefit; // Save only — no Total, no Final
+
+    const parts = [`Total ₹${price.toLocaleString("en-IN")}`, benefit];
+    if (!best.isEstimate && best.finalPrice > 0) {
+      parts.push(`Final ₹${best.finalPrice.toLocaleString("en-IN")}`);
+    }
+    return parts.join(" · ");
   }
 
   function removeOverlay() {
@@ -643,17 +771,12 @@
         <div class="fcc-label">Best offer for your saved cards</div>
         <div class="fcc-card-name">${best.card.bank} · ${best.card.variant}</div>
         ${cardTypeTag}
-        <div class="fcc-savings">${formatOfferBenefit(best, price)}</div>
+        <div class="fcc-savings">${formatSummaryLine(best, price)}</div>
         <div class="fcc-offer-desc">${best.offer.label}</div>
         ${
           showCode
             ? `<div class="fcc-promo" title="Click to copy" id="fcc-copy-code">🎟 Use code: <strong>${promoCode}</strong></div>`
             : `<div class="fcc-no-code">⚠ No verified code — check payment page</div>`
-        }
-        ${
-          price && best.finalPrice > 0 && !best.isEstimate
-            ? `<div class="fcc-final">Final ≈ <strong>₹${best.finalPrice.toLocaleString("en-IN")}</strong></div>`
-            : ""
         }
       </div>
       ${

@@ -248,6 +248,54 @@
       return offers;
     }
 
+    // ── Fare total extraction ───────────────────────────────────────────────
+
+    /** Amount of the fareBreakUpItems entry whose title matches `titleRe`,
+     *  parsed via cleanHtml→parseRupees (same colour-hex guard as coupons), or
+     *  null if no such item. */
+    function fareItemAmount(items, titleRe) {
+      if (!Array.isArray(items)) return null;
+      const item = items.find((it) => it && titleRe.test(String(it.title || "")));
+      return item ? parseRupees(cleanHtml(item.total)) : null;
+    }
+
+    /**
+     * MMT's authoritative fare summary, pulled from the SAME decoded blob the
+     * coupons come from (cards.FARE_BREAKUP.data.footer). Pure + synchronous.
+     *
+     * @returns {{total:number|null, label:string, base:number|null,
+     *            taxes:number|null} | null}
+     *          null (NOT a partial object) when no FARE_BREAKUP footer exists.
+     *
+     * Every amount runs cleanHtml BEFORE parseRupees for the same reason the
+     * coupon path does: MMT wraps figures in <font color='#hhhhhh'> tags and the
+     * colour hex would otherwise leak into the number. The footer is emitted
+     * once per stream growth (identical each time), so the first match wins.
+     */
+    function extractFareTotal(decodedText) {
+      const objects = splitJsonObjects(decodedText);
+      for (let i = 0; i < objects.length; i++) {
+        let obj;
+        try {
+          obj = JSON.parse(objects[i]);
+        } catch (e) {
+          continue;
+        }
+        const data =
+          obj && obj.cards && obj.cards.FARE_BREAKUP && obj.cards.FARE_BREAKUP.data;
+        const footer = data && data.footer;
+        if (!footer) continue; // not the fare card — keep scanning
+        const items = data.fareBreakUpItems;
+        return {
+          total: parseRupees(cleanHtml(footer.totFare)),
+          label: footer.totTxt,
+          base: fareItemAmount(items, /base fare/i),
+          taxes: fareItemAmount(items, /tax|surcharge/i),
+        };
+      }
+      return null;
+    }
+
     // ── gzip primitive (environment-specific) ───────────────────────────────
 
     function isNode() {
@@ -285,24 +333,27 @@
       return gunzipBase64Browser(base64);
     }
 
-    // ── Top-level parse entry point ─────────────────────────────────────────
+    // ── Top-level parse entry points ────────────────────────────────────────
 
     /**
-     * Parse the raw SSE response body of reviewtravellerdt into clean offers:
-     *   [{ couponCode, bank, amount(number rupees), description, isEnabled }]
+     * Decode the SSE body to its concatenated-JSON blob ONCE: for each `data:`
+     * line → base64 → gunzip → utf-8, all concatenated. Returns "" when there
+     * are no chunks or every chunk failed.
+     *
+     * parseMmtCoupons (offers) and parseMmtReview (offers + fare) both route
+     * through this so the same response is never gunzipped twice.
      *
      * @param {string} rawSseText  full SSE response body
      * @param {(b64:string)=>(string|Promise<string>)} [gunzipBase64Fn]
      *        decodes ONE base64 gzip chunk to its utf-8 string. Node tests pass
      *        a zlib.gunzipSync-based fn; the page hook passes the browser
      *        DecompressionStream fn. Defaults to environment auto-detection.
-     * @returns {Promise<Array>} offers (empty array on any failure)
      */
-    async function parseMmtCoupons(rawSseText, gunzipBase64Fn) {
+    async function decodeSseBlob(rawSseText, gunzipBase64Fn) {
       const gunzip =
         typeof gunzipBase64Fn === "function" ? gunzipBase64Fn : defaultGunzipBase64;
       const chunks = extractSseDataChunks(rawSseText);
-      if (chunks.length === 0) return [];
+      if (chunks.length === 0) return "";
 
       let decoded = "";
       for (const chunk of chunks) {
@@ -312,13 +363,53 @@
           // One bad chunk shouldn't sink the whole stream — skip it.
         }
       }
-      if (!decoded) return [];
+      return decoded;
+    }
 
+    /**
+     * Parse the raw SSE response body of reviewtravellerdt into clean offers:
+     *   [{ couponCode, bank, amount(number rupees), description, isEnabled }]
+     * @returns {Promise<Array>} offers (empty array on any failure)
+     */
+    async function parseMmtCoupons(rawSseText, gunzipBase64Fn) {
+      const decoded = await decodeSseBlob(rawSseText, gunzipBase64Fn);
+      if (!decoded) return [];
       try {
         return parseDecodedBlob(decoded);
       } catch (e) {
         return [];
       }
+    }
+
+    /**
+     * Decode the reviewtravellerdt SSE body ONCE and return BOTH the offers and
+     * the fare summary from it:
+     *   { offers: Array, fare: {total,label,base,taxes}|null }
+     *
+     * WHY a sibling of parseMmtCoupons (doc option a) rather than calling
+     * extractFareTotal from the page hook directly (option b): parseMmtCoupons
+     * does not expose its decoded blob, so option (b) would force the hook to
+     * gunzip the same SSE body a SECOND time. Decoding here and running
+     * parseDecodedBlob + extractFareTotal over the single blob avoids that.
+     * extractFareTotal stays exported and pure so Node can test it in isolation.
+     */
+    async function parseMmtReview(rawSseText, gunzipBase64Fn) {
+      const decoded = await decodeSseBlob(rawSseText, gunzipBase64Fn);
+      let offers = [];
+      let fare = null;
+      if (decoded) {
+        try {
+          offers = parseDecodedBlob(decoded);
+        } catch (e) {
+          offers = [];
+        }
+        try {
+          fare = extractFareTotal(decoded);
+        } catch (e) {
+          fare = null;
+        }
+      }
+      return { offers, fare };
     }
 
     // ── Ranking (shared so content.js and the Node tests agree) ─────────────
@@ -432,7 +523,9 @@
     return {
       // parsing
       parseMmtCoupons,
+      parseMmtReview,
       parseDecodedBlob,
+      extractFareTotal,
       extractSseDataChunks,
       splitJsonObjects,
       gunzipBase64Browser,
