@@ -27,6 +27,7 @@
       "js": [
         "content/mmt-parser.js",
         "content/offers.js",
+        "content/booking-context.js",
         "content/content.js"
       ],
       "css": ["content/overlay.css"],

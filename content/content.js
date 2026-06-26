@@ -35,8 +35,35 @@
   let lastOverlayFingerprint = null;
   let overlayDismissed = false; // user explicitly closed it this session
 
-  injectPageHook();
-  listenForApiMessages();
+  // PerimeterX bot detection runs on payments.makemytrip.com (S2) and watches
+  // the request surface. On the payment page FlightCC is strictly DOM-read only:
+  // we NEVER install the main-world page hook and NEVER intercept fetch/XHR.
+  // Only the review/search pages (S1, www.makemytrip.com) use the live API path.
+  if (!isPaymentPage()) {
+    injectPageHook();
+    listenForApiMessages();
+  }
+
+  // ─── Page awareness ───────────────────────────────────────────────────────
+
+  /** S2 — the payment page on its OWN subdomain (PerimeterX-watched). Detected
+   *  by hostname; a visible "Total Due" label corroborates but isn't required. */
+  function isPaymentPage() {
+    return (
+      typeof location !== "undefined" &&
+      location.hostname === "payments.makemytrip.com"
+    );
+  }
+
+  /** S1 — the existing www flow (search / review). Any makemytrip.com page that
+   *  is NOT the payment subdomain. */
+  function isReviewPage() {
+    return (
+      typeof location !== "undefined" &&
+      /(^|\.)makemytrip\.com$/i.test(location.hostname) &&
+      !isPaymentPage()
+    );
+  }
 
   // ─── Page hook injection ──────────────────────────────────────────────────
 
@@ -603,6 +630,76 @@
       : null;
   }
 
+  // ─── S2 payment-total extraction (DOM wrapper around the pure parser) ───────
+
+  /**
+   * Locate the smallest element that contains the whole fare-summary block —
+   * i.e. one that holds the "Total Due", "Fare" AND "Convenience Fee" labels.
+   * Scoping the row scan to this block keeps unrelated ₹ figures elsewhere on the
+   * payment page out of the component sum (the reconciliation guard then only
+   * trips on genuine drift, not on stray prices). Falls back to <body>.
+   */
+  function findFareSummaryRoot() {
+    let best = null;
+    let bestLen = Infinity;
+    document.querySelectorAll("div, section, table, ul, main").forEach((el) => {
+      if (el.closest(`#${OVERLAY_ID}`)) return;
+      const t = el.innerText || "";
+      if (!/total\s*due/i.test(t)) return;
+      if (!/\bfare\b/i.test(t)) return;
+      if (!/convenience\s*fee/i.test(t)) return;
+      if (t.length < bestLen) {
+        best = el;
+        bestLen = t.length;
+      }
+    });
+    return best || document.body;
+  }
+
+  /**
+   * Collect EVERY fare-summary row as { label, valueText }. A row is a small
+   * element whose text carries exactly ONE rupee figure plus a textual label
+   * (so a bare "₹ 17,231" value cell is skipped, and the whole-card element —
+   * too long, many figures — is skipped). Generic by design: any row that isn't
+   * Total Due / Fare / Convenience Fee is treated as an add-on by the parser.
+   */
+  function collectPaymentRows() {
+    const root = findFareSummaryRoot();
+    if (!root) return [];
+    const AMOUNT = /(?:₹|\brs\.?\b|\binr\b)\s*[\d,]+(?:\.\d+)?/gi;
+    const rows = [];
+    const seen = new Set();
+    root.querySelectorAll("div, span, p, li, td, tr, dd, dt").forEach((el) => {
+      if (el.closest(`#${OVERLAY_ID}`)) return; // never read our own overlay
+      const text = (el.innerText || "").replace(/\s+/g, " ").trim();
+      if (!text || text.length > 60) return; // keep it to a single summary row
+      const amounts = text.match(AMOUNT);
+      if (!amounts || amounts.length !== 1) return; // exactly one ₹ value per row
+      const valueText = amounts[0];
+      const label = text.replace(valueText, "").replace(/\s+/g, " ").trim();
+      if (!/[a-z]/i.test(label)) return; // must carry a textual label, not a value
+      const key = label.toLowerCase() + "|" + valueText;
+      if (seen.has(key)) return; // de-dupe nested duplicates of the same row
+      seen.add(key);
+      rows.push({ label, valueText });
+    });
+    return rows;
+  }
+
+  /**
+   * Read the payment-page Total Due (+ fare / conv fee / add-ons) by collecting
+   * the fare-summary rows and handing them to the PURE parser, which applies the
+   * generic reconciliation guard. Returns { total, fare, convFee, addOns,
+   * componentsSum } or null when the total can't be trusted. Never reads inside
+   * #flightcc-overlay.
+   */
+  function detectPaymentTotalFromDom() {
+    if (!document.body) return null;
+    const BC = typeof window !== "undefined" ? window.BookingContext : null;
+    if (!BC || typeof BC.parsePaymentTotals !== "function") return null;
+    return BC.parsePaymentTotals(collectPaymentRows());
+  }
+
   /**
    * Detected fare for the current page, as a priority chain — first hit wins:
    *   1. MMT's real Total Amount from the API (reconciled)        — authoritative
@@ -854,6 +951,18 @@
       return;
     }
 
+    // S2 (payments.makemytrip.com) takes a completely separate, DOM-read-only
+    // path: no page hook, no SSE/coupons, no DOM offer scrape — see runPaymentPage.
+    if (isPaymentPage()) {
+      runPaymentPage();
+      return;
+    }
+    runReviewPage();
+  }
+
+  // ─── Review page (S1) — the existing live-offers flow ──────────────────────
+
+  function runReviewPage() {
     chrome.storage.local.get(["cards"], ({ cards }) => {
       if (!cards || cards.length === 0) {
         removeOverlay();
@@ -866,6 +975,29 @@
       if (offers.length === 0) {
         showNoMatchOverlay(false);
         return;
+      }
+
+      // ── S1 write ──────────────────────────────────────────────────────────
+      // Persist this booking's offers + total so the payment page (S2, a
+      // DIFFERENT subdomain where offers aren't rendered and PerimeterX forbids
+      // request interception) can recompute finals against its fresh Total Due.
+      // Additive only — does not change how offers/totals are extracted above.
+      if (
+        window.BookingContext &&
+        typeof window.BookingContext.saveContext === "function"
+      ) {
+        window.BookingContext.saveContext({
+          version: 1,
+          createdAt: Date.now(),
+          hostname: location.hostname,
+          url: location.href,
+          s1Total:
+            typeof price === "number" && Number.isFinite(price) ? price : null,
+          cards,
+          offers,
+          // TODO(session-key): bind by a real MMT booking id if one is ever
+          // confirmed, instead of the s1Total ±2 content heuristic.
+        });
       }
 
       // Shared ranking logic lives in mmt-parser.js (loaded as a content script
@@ -897,6 +1029,97 @@
       }
 
       showOverlay(ranked[0], ranked, price);
+    });
+  }
+
+  // ─── Payment page (S2) — DOM-read only, recompute from saved context ────────
+
+  /**
+   * S2 flow on payments.makemytrip.com. Strictly DOM-read: it reads the page's
+   * fresh "Total Due" (which already bundles the convenience fee AND every
+   * add-on), binds to the offers S1 saved for this booking, and recomputes the
+   * finals through the SAME ranking engine. No request interception whatsoever.
+   */
+  function runPaymentPage() {
+    const BC = typeof window !== "undefined" ? window.BookingContext : null;
+    if (!BC || typeof BC.recomputeFromContext !== "function") return;
+
+    // 1–2. Read the Total Due. Unknown (couldn't reconcile) → soft state, never
+    // a guessed number.
+    const totals = detectPaymentTotalFromDom();
+    if (!totals || typeof totals.total !== "number") {
+      showPaymentMessage(
+        "Couldn't read the Total Due — please verify the amount on the payment page."
+      );
+      return;
+    }
+    const { total, fare, convFee, addOns } = totals;
+
+    // 3. Bind to the booking context S1 captured (prefer the one whose total
+    // matches this fare). No context → tell the user to open offers/review first.
+    BC.loadActiveContexts(() => {
+      const context = BC.getActiveContext(Date.now(), { matchFare: fare });
+      if (!context) {
+        showPaymentMessage(
+          "Open the offers / review page on MakeMyTrip first — offers aren't shown on the payment page."
+        );
+        return;
+      }
+
+      // 4. Recompute finals against the FRESH Total Due (routes through the
+      // existing engine; FLAT / waivesConvenienceFee / fare-only-% handled there).
+      const ranked = BC.recomputeFromContext(
+        context,
+        total,
+        { fare, convFee, addOns },
+        {
+          rankOptions: {
+            isCompatible: (card, offer) =>
+              cardTypeCompatible(inferUserCardType(card), offer.cardType),
+          },
+        }
+      );
+
+      if (!ranked || ranked.length === 0) {
+        showNoMatchOverlay(true);
+        return;
+      }
+
+      // 5. Render via the existing overlay, using Total Due as the total.
+      showOverlay(ranked[0], ranked, total);
+    });
+  }
+
+  /**
+   * Soft overlay state for the payment page (total unknown, or no saved context
+   * to bind to). Reuses the existing overlay markup/classes — additive helper,
+   * does not modify showNoMatchOverlay.
+   */
+  function showPaymentMessage(text) {
+    const fp = "payment-msg:" + text;
+    if (fp === lastOverlayFingerprint && document.getElementById(OVERLAY_ID)) return;
+    lastOverlayFingerprint = fp;
+
+    removeOverlay();
+
+    const container = document.createElement("div");
+    container.id = OVERLAY_ID;
+    container.innerHTML = `
+      <div class="fcc-header">
+        <span class="fcc-logo">✈ FlightCC</span>
+        <button class="fcc-close" id="fcc-close-btn">✕</button>
+      </div>
+      <div class="fcc-no-match">
+        ${text}<br/>
+        <small>FlightCC shows live MMT data only.</small>
+      </div>
+    `;
+
+    document.body.appendChild(container);
+    document.getElementById("fcc-close-btn").addEventListener("click", () => {
+      removeOverlay();
+      overlayDismissed = true;
+      lastOverlayFingerprint = null;
     });
   }
 
